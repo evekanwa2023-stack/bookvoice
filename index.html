@@ -946,7 +946,7 @@ window.addEventListener('DOMContentLoaded', () => {
   // Try silent Drive re-auth if previously connected
   if (gdriveEnabled) {
     if (isTokenValid()) { gdriveRestoreOnLoad(); }
-    else { silentReauth(); }
+    else { checkDriveTokenExpiry(); }
   }
 });
 
@@ -4410,29 +4410,15 @@ function checkDriveTokenExpiry() {
   if (!gdriveEnabled) return;
   const bar = document.getElementById('drive-reconnect-bar');
   if (!bar) return;
-  if (!isTokenValid()) {
-    // Token expired — show banner and try silent reauth
-    bar.style.display = 'flex';
-    attemptSilentAuth();
-  } else if (shouldPreRefresh()) {
-    // Token expiring soon — silently refresh before it expires
-    attemptSilentAuth();
-  } else {
-    bar.style.display = 'none';
-  }
+  bar.style.display = isTokenValid() ? 'none' : 'flex';
+  updateGDriveUI();
+  updateDriveStatusDot();
 }
 
 async function tapReconnectDrive() {
   const bar = document.getElementById('drive-reconnect-bar');
   if (bar) bar.querySelector('button').textContent = 'Connecting...';
   await signInGDrive();
-  if (!isTokenValid()) {
-    // Google's OAuth popup sometimes only completes account selection on the
-    // first attempt without finishing the token grant (known Identity
-    // Services quirk) — retry once automatically instead of making the user
-    // tap Reconnect a second time themselves.
-    await signInGDrive();
-  }
   if (isTokenValid()) {
     if (bar) bar.style.display = 'none';
     // Push any pending progress
@@ -5536,12 +5522,19 @@ function isBrowseTokenValid() {
   return gdriveBrowseToken && Date.now() < gdriveBrowseExpiry - 60000;
 }
 
+let browseAuthPending = null;
 function signInGDriveBrowse() {
+  if (browseAuthPending) return browseAuthPending;
+  browseAuthPending = requestDriveBrowseAuth().finally(() => { browseAuthPending = null; });
+  return browseAuthPending;
+}
+function requestDriveBrowseAuth() {
   return new Promise((resolve) => {
     if (!window.google) {
       const s = document.createElement('script');
       s.src = 'https://accounts.google.com/gsi/client';
       s.onload = () => doSignInBrowse(resolve);
+      s.onerror = () => { showToast('Could not load Google Sign-In. Try again.'); resolve(false); };
       document.head.appendChild(s);
     } else {
       doSignInBrowse(resolve);
@@ -5554,10 +5547,10 @@ function doSignInBrowse(resolve) {
     const client = google.accounts.oauth2.initTokenClient({
       client_id: GDRIVE_CLIENT_ID,
       scope: GDRIVE_BROWSE_SCOPES,
-      // Always show the account chooser — this connection is meant to be
-      // pickable independently of whichever account is already signed in
-      // for sync, so someone can browse a different Drive on purpose.
-      prompt: 'select_account',
+      // Reuse this browser account; switching accounts explicitly clears the hint.
+      prompt: gdriveBrowseEmail ? '' : 'select_account',
+      ...(gdriveBrowseEmail ? {hint: gdriveBrowseEmail} : {}),
+      error_callback: () => { showToast('Google connection cancelled or popup blocked. Tap Connect again.'); resolve(false); },
       callback: async (resp) => {
         if (resp.error) { showToast('Sign-in failed: ' + resp.error); resolve(false); return; }
         gdriveBrowseToken = resp.access_token;
@@ -5963,6 +5956,8 @@ async function toggleGDrive() {
     gdriveToken = null; gdriveExpiry = 0; gdriveEnabled = false;
     localStorage.removeItem('gdrive_token');
     localStorage.removeItem('gdrive_expiry');
+    gdriveSyncEmail = '';
+    localStorage.removeItem('gdrive_sync_email');
     updateGDriveUI();
     showToast('Google Drive disconnected');
   } else {
@@ -5970,13 +5965,21 @@ async function toggleGDrive() {
   }
 }
 
+let syncAuthPending = null;
+let gdriveSyncEmail = localStorage.getItem('gdrive_sync_email') || '';
 function signInGDrive() {
+  if (syncAuthPending) return syncAuthPending;
+  syncAuthPending = requestDriveSyncAuth().finally(() => { syncAuthPending = null; });
+  return syncAuthPending;
+}
+function requestDriveSyncAuth() {
   return new Promise((resolve) => {
     if (!window.google) {
       showToast('Loading Google Sign-In...');
       const s = document.createElement('script');
       s.src = 'https://accounts.google.com/gsi/client';
       s.onload = () => doSignIn(resolve);
+      s.onerror = () => { showToast('Could not load Google Sign-In. Try again.'); resolve(false); };
       document.head.appendChild(s);
     } else {
       doSignIn(resolve);
@@ -5988,9 +5991,24 @@ function doSignIn(resolve) {
   try {
     const client = google.accounts.oauth2.initTokenClient({
       client_id: GDRIVE_CLIENT_ID,
-      scope: GDRIVE_SCOPES,
+      scope: GDRIVE_SCOPES + ' email',
+      prompt: gdriveSyncEmail ? '' : 'select_account',
+      ...(gdriveSyncEmail ? {hint: gdriveSyncEmail} : {}),
+      error_callback: () => { showToast('Google connection cancelled or popup blocked. Tap Connect again.'); resolve(false); },
       callback: async (resp) => {
         if (resp.error) { showToast('Sign-in failed: ' + resp.error); resolve(false); return; }
+        try {
+          const infoResponse = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {headers: {Authorization: 'Bearer ' + resp.access_token}});
+          if (!infoResponse.ok) throw new Error('Account lookup failed');
+          const info = await infoResponse.json();
+          if (!info.email) throw new Error('Account email unavailable');
+          if (gdriveSyncEmail && gdriveSyncEmail !== info.email) {
+            gdriveSaveFileId = null;
+            localStorage.removeItem('gdrive_file_id');
+          }
+          gdriveSyncEmail = info.email;
+          localStorage.setItem('gdrive_sync_email', info.email);
+        } catch (e) { showToast('Could not verify the sync account. Please reconnect.'); resolve(false); return; }
         gdriveToken = resp.access_token;
         gdriveExpiry = Date.now() + (resp.expires_in * 1000);
         gdriveEnabled = true;
@@ -6001,8 +6019,7 @@ function doSignIn(resolve) {
         startReconnectChecker();
         showToast('☁️ Google Drive connected!');
         // Push latest local progress to Drive immediately on reconnect
-        gdriveSavePosition();
-        await gdriveLoadSaves();
+        try { await gdriveSavePosition(); } finally { resolve(true); }
         resolve(true);
       }
     });
@@ -6039,7 +6056,7 @@ async function gdriveRequest(method, url, body) {
     opts.body = JSON.stringify(body);
   }
   const r = await fetch(url, opts);
-  if (!r.ok) return null;
+  if (!r.ok) { if (r.status === 401) { gdriveExpiry = 0; checkDriveTokenExpiry(); } return null; }
   return r.json();
 }
 
@@ -6071,7 +6088,11 @@ async function gdriveLoadSaves() {
 }
 
 async function gdriveSavePosition() {
-  if (!gdriveEnabled || !isTokenValid()) return;
+  if (!gdriveEnabled || !isTokenValid()) {
+    if (gdriveEnabled) { localStorage.setItem('gdrive_sync_pending', '1'); checkDriveTokenExpiry(); }
+    return false;
+  }
+  localStorage.setItem('gdrive_sync_pending', '1');
   // Strip covers from library before saving (too large for Drive JSON)
   const libraryForDrive = library.map(b => {
     const {cover, ...rest} = b;
@@ -6094,11 +6115,12 @@ async function gdriveSavePosition() {
     const body = JSON.stringify(saves);
     if (fileId) {
       // Update existing file
-      await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`, {
+      const r = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`, {
         method: 'PATCH',
         headers: { 'Authorization': 'Bearer ' + gdriveToken, 'Content-Type': 'application/json' },
         body
       });
+      if (!r.ok) { if (r.status === 401) { gdriveExpiry = 0; checkDriveTokenExpiry(); } return false; }
     } else {
       // Create new file in appDataFolder
       const meta = { name: 'bookvoice-saves.json', parents: ['appDataFolder'] };
@@ -6110,13 +6132,16 @@ async function gdriveSavePosition() {
         headers: { 'Authorization': 'Bearer ' + gdriveToken },
         body: form
       });
+      if (!r.ok) { if (r.status === 401) { gdriveExpiry = 0; checkDriveTokenExpiry(); } return false; }
       const d = await r.json();
       if (d.id) {
         gdriveSaveFileId = d.id;
         localStorage.setItem('gdrive_file_id', d.id);
       }
     }
-  } catch(e) {}
+    localStorage.removeItem('gdrive_sync_pending');
+    return true;
+  } catch(e) { return false; }
 }
 
 async function gdriveRestoreOnLoad() {
@@ -6226,7 +6251,8 @@ async function driveBackupPosition() {
   if (!bookTitle) { showToast('Open a book first, then back it up'); return; }
   updateLibraryProgress();
   showToast('☁️ Backing up to Drive...');
-  await gdriveSavePosition();
+  const saved = await gdriveSavePosition();
+  if (!saved) { showToast('Backup not sent. Progress remains on this device; reconnect and try again.'); return; }
   showToast('☁️ Backed up "' + bookTitle + '" — chapter ' + (currentChapter + 1));
 }
 
@@ -6238,45 +6264,14 @@ function showToast(msg, duration) {
 
 // Drive init handled in DOMContentLoaded above
 
-async function silentReauth() {
-  try {
-    if (!window.google) {
-      const s = document.createElement('script');
-      s.src = 'https://accounts.google.com/gsi/client';
-      s.onload = () => attemptSilentAuth();
-      document.head.appendChild(s);
-    } else {
-      attemptSilentAuth();
-    }
-  } catch(e) {}
-}
-
-function attemptSilentAuth() {
-  try {
-    const client = google.accounts.oauth2.initTokenClient({
-      client_id: GDRIVE_CLIENT_ID,
-      scope: GDRIVE_SCOPES,
-      prompt: '', // empty = silent, no popup
-      callback: async (resp) => {
-        if (resp.error) return;
-        gdriveToken = resp.access_token;
-        gdriveExpiry = Date.now() + (resp.expires_in * 1000);
-        gdriveEnabled = true;
-        localStorage.setItem('gdrive_token', gdriveToken);
-        localStorage.setItem('gdrive_expiry', gdriveExpiry);
-        updateGDriveUI();
-        updateDriveStatusDot();
-        const bar=document.getElementById('drive-reconnect-bar'); if(bar) bar.style.display='none';
-        // Push any local progress that happened while disconnected
-        if (bookTitle) gdriveSavePosition();
-        await gdriveRestoreOnLoad();
-      }
-    });
-    client.requestAccessToken({ prompt: '' });
-  } catch(e) {}
-}
+// GIS token requests must begin with a user gesture, including renewal.
+// Foreground recovery only updates status; it never opens OAuth popups.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') checkDriveTokenExpiry();
+});
+window.addEventListener('pageshow', checkDriveTokenExpiry);
 
 </script>
 </body>
 </html>
-<!-- Bookvoice v3.3.56 | built 2026-12-11 -->
+<!-- Bookvoice v3.3.57 | built 2026-12-12 -->
